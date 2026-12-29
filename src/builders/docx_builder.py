@@ -4,7 +4,7 @@ import io
 from pathlib import Path
 from typing import List, Tuple
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
@@ -31,40 +31,56 @@ def _set_table_borders(table) -> None:
     tbl_pr.append(borders)
 
 
-def _parse_html_table(html: str) -> Tuple[int, int, List[List[Tuple[str, int, int]]]]:
+def _parse_html_table(html: str) -> Tuple[int, int, List[List[Tuple[int, int, Tag, int, int]]]]:
     """
-    Parse an HTML table into a grid of (text, rowspan, colspan) entries.
-    Returns (num_rows, num_cols, grid).
+    Parse an HTML table into a grid of (row_idx, col_idx, cell_tag, rowspan, colspan) entries,
+    dropping completely empty ghost rows when non-empty rows exist.
     """
     soup = BeautifulSoup(html, "lxml")
     tr_tags = soup.find_all("tr")
     if not tr_tags:
         return 0, 0, []
 
+    def _cell_has_content(cell: Tag) -> bool:
+        if cell.get_text(strip=True):
+            return True
+        return any(bool(t.get("data-latex", "").strip()) for t in cell.find_all(attrs={"data-latex": True}))
+
+    # Filter out rows where every cell is empty and no cell has rowspan > 1
+    non_empty_trs = [
+        tr
+        for tr in tr_tags
+        if any(
+            _cell_has_content(c) or int(c.get("rowspan", 1) or 1) > 1
+            for c in tr.find_all(["td", "th"])
+        )
+    ]
+    if non_empty_trs:
+        tr_tags = non_empty_trs
+
     occupied = set()
-    rows_cells: List[List[Tuple[int, int, str, int, int]]] = []
+    rows_cells: List[List[Tuple[int, int, Tag, int, int]]] = []
     max_cols = 0
 
     for r_idx, tr in enumerate(tr_tags):
-        row_items: List[Tuple[int, int, str, int, int]] = []
+        row_items: List[Tuple[int, int, Tag, int, int]] = []
         c_idx = 0
         for cell in tr.find_all(["td", "th"]):
             while (r_idx, c_idx) in occupied:
                 c_idx += 1
             rowspan = max(1, int(cell.get("rowspan", 1) or 1))
             colspan = max(1, int(cell.get("colspan", 1) or 1))
-            text = " ".join(cell.get_text(" ", strip=True).split())
 
             for dr in range(rowspan):
                 for dc in range(colspan):
                     occupied.add((r_idx + dr, c_idx + dc))
 
-            row_items.append((r_idx, c_idx, text, rowspan, colspan))
+            row_items.append((r_idx, c_idx, cell, rowspan, colspan))
             c_idx += colspan
             max_cols = max(max_cols, c_idx)
         rows_cells.append(row_items)
 
-    return len(tr_tags), max_cols, rows_cells  # type: ignore[return-value]
+    return len(tr_tags), max_cols, rows_cells
 
 
 class DocxBuilder:
@@ -161,10 +177,59 @@ class DocxBuilder:
 
         if block.image_bytes:
             run = p.add_run()
-            run.add_picture(io.BytesIO(block.image_bytes), width=Inches(3.2))
+            x1, _, x2, _ = block.bbox
+            est_w = max(1.0, min(5.8, (x2 - x1) / 250.0)) if x2 > x1 else 3.0
+            run.add_picture(io.BytesIO(block.image_bytes), width=Inches(est_w))
         elif block.latex:
             run = p.add_run(f"$${block.latex}$$")
             run.italic = True
+
+    def _populate_rich_cell(self, word_cell, html_cell: Tag) -> None:
+        word_cell.text = ""
+        p = word_cell.paragraphs[0]
+
+        def _walk(node) -> None:
+            for child in node.children:
+                if isinstance(child, NavigableString):
+                    txt = str(child)
+                    if txt:
+                        p.add_run(txt)
+                elif isinstance(child, Tag):
+                    latex = child.get("data-latex")
+                    if latex:
+                        ltx_str = str(latex).strip()
+                        omml = latex_to_omml(ltx_str, display=False)
+                        if omml is not None:
+                            self._append_omml_to_paragraph(p, omml)
+                        elif ltx_str:
+                            r = p.add_run(ltx_str)
+                            r.italic = True
+                    elif child.name == "sub":
+                        sub_txt = child.get_text()
+                        if sub_txt:
+                            r = p.add_run(sub_txt)
+                            r.font.subscript = True
+                    elif child.name == "sup":
+                        sup_txt = child.get_text()
+                        if sup_txt:
+                            r = p.add_run(sup_txt)
+                            r.font.superscript = True
+                    elif child.name in ("b", "strong"):
+                        b_txt = child.get_text()
+                        if b_txt:
+                            r = p.add_run(b_txt)
+                            r.bold = True
+                    elif child.name in ("i", "em"):
+                        i_txt = child.get_text()
+                        if i_txt:
+                            r = p.add_run(i_txt)
+                            r.italic = True
+                    elif child.name == "br":
+                        p.add_run("\n")
+                    else:
+                        _walk(child)
+
+        _walk(html_cell)
 
     def _write_table_block(self, doc: Document, block: ContentBlock) -> None:
         if block.html_table:
@@ -174,13 +239,13 @@ class DocxBuilder:
                 table.autofit = True
                 _set_table_borders(table)
                 for items in row_items:
-                    for r_idx, c_idx, text, rowspan, colspan in items:
+                    for r_idx, c_idx, cell_tag, rowspan, colspan in items:
                         cell = table.cell(r_idx, c_idx)
                         if rowspan > 1 or colspan > 1:
                             end_r = min(r_idx + rowspan - 1, num_rows - 1)
                             end_c = min(c_idx + colspan - 1, num_cols - 1)
                             cell = cell.merge(table.cell(end_r, end_c))
-                        cell.text = text
+                        self._populate_rich_cell(cell, cell_tag)
                 doc.add_paragraph()
                 return
 

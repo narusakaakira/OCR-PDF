@@ -1,23 +1,41 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 from pathlib import Path
+import re
 import sys
 import types
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
 import torch
-from torchvision.transforms.functional import resize as tv_resize
+
+from src.builders.math_converter import normalize_latex_for_rendering
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_UNIMERNET_DIR = PROJECT_ROOT / "models" / "unimernet_small"
-DEFAULT_UNIMERNET_REPO = "wanderkid/unimernet_small"
+DEFAULT_UNIMERNET_BASE_DIR = PROJECT_ROOT / "models" / "unimernet_base"
+DEFAULT_UNIMERNET_SMALL_DIR = PROJECT_ROOT / "models" / "unimernet_small"
+DEFAULT_UNIMERNET_BASE_REPO = "wanderkid/unimernet_base"
+DEFAULT_UNIMERNET_SMALL_REPO = "wanderkid/unimernet_small"
 _INPUT_SIZE = (192, 672)  # (height, width)
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+_SPACED_FUNC_RE = re.compile(
+    r"(?<!\\)\b(c\s+o\s+s|s\s+i\s+n|t\s+a\s+n|l\s+o\s+g|l\s+i\s+m|m\s+a\s+x|m\s+i\s+n|e\s+x\s+p)\b"
+)
+_SINGLE_ROW_ARRAY_RE = re.compile(
+    r"^\\begin\{array\}\s*\{[^{}]*\}\s*(?:&\s*\{[\s{}]*\}\s*)*\{+\s*([^&]+?)\s*\}+(?:\s*&\s*\{[\s{}]*\})*\s*\\end\{array\}$"
+)
+_OUTER_LATEX_SPACE_RE = re.compile(
+    r"^(?:\\qquad|\\quad|\\!|\\,|\\;|\\:|\\\s|\s)+|(?:\\qquad|\\quad|\\!|\\,|\\;|\\:|\\\s|\s)+$"
+)
+_PURE_SPACING_RE = re.compile(r"^(?:\\qquad|\\quad|\\!|\\,|\\;|\\:|\\\s|\s)*$")
 
 
 def _bootstrap_unimernet_submodules() -> None:
@@ -42,27 +60,37 @@ def _bootstrap_unimernet_submodules() -> None:
             sys.modules[mod_name] = pkg
 
 
+def _find_weight_file(folder: Path) -> Optional[Path]:
+    if not folder.is_dir():
+        return None
+    for pattern in ("pytorch_model.pth", "unimernet*.pth", "*.pth", "pytorch_model.bin"):
+        matches = sorted(folder.glob(pattern))
+        if matches:
+            return matches[0]
+    return None
+
+
 class FormulaRecognizer:
     """
-    GPU-accelerated technical formula recognizer powered by UniMERNet-Small
-    (BF16/FP16 + KV-cache + True Tensor Batching on CUDA).
+    GPU-accelerated technical formula recognizer powered by UniMERNet Base
+    (BF16/FP16 + KV-cache + 3-Tier Dynamic Token Batching + Perceptual RAM Cache).
     """
 
     def __init__(
         self,
         model_dir: str | Path | None = None,
         device: str | None = None,
-        max_seq_len: int = 256,
+        max_seq_len: int = 1024,
     ) -> None:
-        self.model_dir = Path(model_dir) if model_dir else DEFAULT_UNIMERNET_DIR
-        self._ensure_weights()
+        self.fallback_warning: Optional[str] = None
+        self.model_dir, weight_file = self._resolve_weights(model_dir)
+        self.model_variant = self.model_dir.name
 
         _bootstrap_unimernet_submodules()
         from unimernet.models.unimernet.encoder_decoder import DonutEncoderDecoder, DonutTokenizer
 
         has_cuda = torch.cuda.is_available()
         self.active_device = device or ("cuda:0" if has_cuda else "cpu")
-        self.fallback_warning: Optional[str] = None
         if not self.active_device.startswith("cuda"):
             self.fallback_warning = "UniMERNet đang chạy trên CPU (không tìm thấy CUDA GPU)."
 
@@ -74,6 +102,8 @@ class FormulaRecognizer:
             self.dtype = torch.float32
 
         self.max_seq_len = max_seq_len
+        self._cache: Dict[bytes, str] = {}
+
         with contextlib.redirect_stdout(io.StringIO()):
             self.tokenizer = DonutTokenizer(str(self.model_dir))
             self.net = DonutEncoderDecoder(
@@ -84,7 +114,6 @@ class FormulaRecognizer:
                 eos_token_id=self.tokenizer.eos_token_id,
             )
 
-        weight_file = self.model_dir / "unimernet_small.pth"
         ckpt = torch.load(str(weight_file), map_location="cpu", weights_only=False)
         raw_sd = ckpt.get("model", ckpt)
         cleaned_sd = {
@@ -95,18 +124,51 @@ class FormulaRecognizer:
         self.net.to(self.active_device, dtype=self.dtype)
         self.net.eval()
 
-    def _ensure_weights(self) -> None:
-        weight_file = self.model_dir / "unimernet_small.pth"
-        if weight_file.exists():
-            return
+    def _resolve_weights(self, custom_dir: str | Path | None) -> Tuple[Path, Path]:
+        if custom_dir is not None:
+            target = Path(custom_dir)
+            wf = _find_weight_file(target)
+            if wf is not None:
+                return target, wf
+
+        base_wf = _find_weight_file(DEFAULT_UNIMERNET_BASE_DIR)
+        if base_wf is not None:
+            return DEFAULT_UNIMERNET_BASE_DIR, base_wf
+
+        # Attempt one-time download of wanderkid/unimernet_base; fallback offline to unimernet_small
+        try:
+            from huggingface_hub import snapshot_download
+
+            DEFAULT_UNIMERNET_BASE_DIR.mkdir(parents=True, exist_ok=True)
+            snapshot_download(repo_id=DEFAULT_UNIMERNET_BASE_REPO, local_dir=str(DEFAULT_UNIMERNET_BASE_DIR))
+            base_wf = _find_weight_file(DEFAULT_UNIMERNET_BASE_DIR)
+            if base_wf is not None:
+                return DEFAULT_UNIMERNET_BASE_DIR, base_wf
+        except Exception as exc:
+            small_wf = _find_weight_file(DEFAULT_UNIMERNET_SMALL_DIR)
+            if small_wf is not None:
+                self.fallback_warning = (
+                    f"Không tải được unimernet_base ({exc}); dùng bản offline unimernet_small."
+                )
+                return DEFAULT_UNIMERNET_SMALL_DIR, small_wf
+
         from huggingface_hub import snapshot_download
 
-        self.model_dir.mkdir(parents=True, exist_ok=True)
-        snapshot_download(repo_id=DEFAULT_UNIMERNET_REPO, local_dir=str(self.model_dir))
+        DEFAULT_UNIMERNET_SMALL_DIR.mkdir(parents=True, exist_ok=True)
+        snapshot_download(repo_id=DEFAULT_UNIMERNET_SMALL_REPO, local_dir=str(DEFAULT_UNIMERNET_SMALL_DIR))
+        small_wf = _find_weight_file(DEFAULT_UNIMERNET_SMALL_DIR)
+        if small_wf is None:
+            raise FileNotFoundError("Không tìm thấy trọng số UniMERNet trong thư mục models/.")
+        return DEFAULT_UNIMERNET_SMALL_DIR, small_wf
 
     @staticmethod
-    def _preprocess_crop(crop_rgb: np.ndarray) -> Optional[np.ndarray]:
-        """Replicate UniMERNet FormulaImageEvalProcessor (crop margins -> resize/pad 192x672 -> norm)."""
+    def _preprocess_crop(crop_rgb: np.ndarray) -> Optional[Tuple[bytes, int, int, np.ndarray]]:
+        """
+        Match UniMERNet VariableDonutImageProcessor:
+        tight ink crop + 8px safe white margin -> aspect-preserving resize (capped upscale for tiny inline glyphs)
+        -> white pad (255) to 192x672 -> RGB ImageNet normalization.
+        Returns (cache_key, ink_h, ink_w, chw_float32_array).
+        """
         if crop_rgb is None or crop_rgb.size == 0:
             return None
         h0, w0 = crop_rgb.shape[:2]
@@ -115,87 +177,146 @@ class FormulaRecognizer:
 
         gray_u8 = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY)
         min_v, max_v, _, _ = cv2.minMaxLoc(gray_u8)
-        if max_v > min_v:
-            stretched = ((gray_u8.astype(np.float32) - min_v) * (255.0 / (max_v - min_v)))
-            fg_mask = (stretched < 200.0).astype(np.uint8) * 255
-            coords = cv2.findNonZero(fg_mask)
-            if coords is not None:
-                x, y, w, h = cv2.boundingRect(coords)
-                if w > 1 and h > 1:
-                    crop_rgb = crop_rgb[y : y + h, x : x + w]
-
-        pil_img = Image.fromarray(crop_rgb)
-        if pil_img.width == 0 or pil_img.height == 0:
+        if max_v <= min_v or min_v > 235:
             return None
 
-        target_h, target_w = _INPUT_SIZE
-        pil_img = tv_resize(pil_img, min(_INPUT_SIZE))
-        pil_img.thumbnail((target_w, target_h))
+        stretched = (gray_u8.astype(np.float32) - float(min_v)) * (255.0 / float(max_v - min_v))
+        fg_mask = (stretched < 205.0).astype(np.uint8) * 255
+        coords = cv2.findNonZero(fg_mask)
+        if coords is None:
+            return None
 
-        delta_w = target_w - pil_img.width
-        delta_h = target_h - pil_img.height
+        x, y, ink_w, ink_h = cv2.boundingRect(coords)
+        if ink_w < 2 or ink_h < 2:
+            return None
+        tight_rgb = crop_rgb[y : y + ink_h, x : x + ink_w]
+        tight_gray = gray_u8[y : y + ink_h, x : x + ink_w]
+
+        # Collision-safe perceptual hash key for repeated vector PDF symbols (x(t), \delta[n], \omega_0, ...)
+        thumb_w = min(ink_w, 96)
+        thumb_h = min(ink_h, 32)
+        thumb = (cv2.resize(tight_gray, (thumb_w, thumb_h), interpolation=cv2.INTER_AREA) // 8).tobytes()
+        cache_key = hashlib.blake2b(
+            thumb + ink_h.to_bytes(2, "little", signed=False) + ink_w.to_bytes(2, "little", signed=False),
+            digest_size=16,
+        ).digest()
+
+        # Safe 8px white margin prevents top/bottom integral limits and piecewise rows from touching canvas border
+        margin = 8
+        framed_rgb = cv2.copyMakeBorder(
+            tight_rgb,
+            margin,
+            margin,
+            margin,
+            margin,
+            cv2.BORDER_CONSTANT,
+            value=(255, 255, 255),
+        )
+
+        target_h, target_w = _INPUT_SIZE
+        fh, fw = framed_rgb.shape[:2]
+        # Give tiny 1-2 char glyphs (e.g. 'k', 'A') enough pixel area for 4x4 Swin patches while keeping lines natural
+        max_up = 2.65 if (ink_w < 48 and ink_h < 52) else 1.85
+        scale = min(float(target_w) / float(fw), float(target_h) / float(fh), max_up)
+        new_w = max(1, min(target_w, int(round(fw * scale))))
+        new_h = max(1, min(target_h, int(round(fh * scale))))
+
+        pil_img = Image.fromarray(framed_rgb).resize((new_w, new_h), Image.Resampling.BILINEAR)
+        delta_w = target_w - new_w
+        delta_h = target_h - new_h
         pad_w = delta_w // 2
         pad_h = delta_h // 2
-        padded = ImageOps.expand(pil_img, (pad_w, pad_h, delta_w - pad_w, delta_h - pad_h), fill=0)
+        padded = ImageOps.expand(
+            pil_img,
+            (pad_w, pad_h, delta_w - pad_w, delta_h - pad_h),
+            fill=(255, 255, 255),
+        )
 
-        padded_gray = cv2.cvtColor(np.asarray(padded), cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
-        norm = (padded_gray - 0.7931) / 0.1738
-        return norm[np.newaxis, :, :]  # (1, 192, 672)
+        rgb_f32 = np.asarray(padded, dtype=np.float32) * (1.0 / 255.0)
+        norm_chw = ((rgb_f32 - _IMAGENET_MEAN) / _IMAGENET_STD).transpose(2, 0, 1)
+        return cache_key, ink_h, ink_w, norm_chw
+
+    def _tier_for_crop(self, ink_h: int, ink_w: int, base_batch_size: int) -> Tuple[int, int, int]:
+        """
+        Return (tier_id, max_new_tokens, tier_batch_size) so short inline tokens decode in big fast batches
+        while multi-line matrices/piecewise equations get full 1024-token budget without truncation.
+        """
+        if ink_h <= 62 and ink_w <= 280:
+            return 0, min(88, self.max_seq_len), max(base_batch_size, 32)
+        if ink_h < 140 and (ink_h * ink_w) < 75000:
+            return 1, min(288, self.max_seq_len), max(1, base_batch_size)
+        return 2, self.max_seq_len, max(1, min(base_batch_size, 8))
 
     def recognize_batch(self, crops: List[np.ndarray], batch_size: int = 16) -> List[str]:
-        """Run complexity-sorted batched GPU inference with KV-cache and automatic CUDA OOM splitting."""
+        """Run cached, 3-tier dynamic-token batched GPU inference with KV-cache and OOM splitting."""
         if not crops:
             return []
 
         results = [""] * len(crops)
-        prepared_items: List[Tuple[float, int, np.ndarray]] = []
+        # Group uncached unique keys by tier so identical symbols in the same window are decoded only once
+        pending_by_key: Dict[bytes, Tuple[int, int, np.ndarray, List[int]]] = {}
 
         for idx, crop in enumerate(crops):
-            arr = self._preprocess_crop(crop)
-            if arr is not None:
-                # Estimate visual token complexity by dark foreground density so short formulas finish fast together
-                ink_score = float((arr < 0.0).sum())
-                prepared_items.append((ink_score, idx, arr))
+            prep = self._preprocess_crop(crop)
+            if prep is None:
+                continue
+            cache_key, ink_h, ink_w, chw = prep
+            cached_val = self._cache.get(cache_key)
+            if cached_val is not None:
+                results[idx] = cached_val
+                continue
+            existing = pending_by_key.get(cache_key)
+            if existing is not None:
+                existing[3].append(idx)
+            else:
+                pending_by_key[cache_key] = (ink_h, ink_w, chw, [idx])
 
-        if not prepared_items:
+        if not pending_by_key:
             return results
 
-        prepared_items.sort(key=lambda item: item[0])
-        valid_indices = [item[1] for item in prepared_items]
-        valid_tensors = [item[2] for item in prepared_items]
+        tiers: Dict[int, List[Tuple[int, bytes, np.ndarray, List[int], int, int]]] = {0: [], 1: [], 2: []}
+        for c_key, (ink_h, ink_w, chw, dst_indices) in pending_by_key.items():
+            tier_id, tier_tokens, tier_bs = self._tier_for_crop(ink_h, ink_w, batch_size)
+            tiers[tier_id].append((ink_h * ink_w, c_key, chw, dst_indices, tier_tokens, tier_bs))
 
-        curr_bs = max(1, min(batch_size, len(valid_tensors)))
-        pos = 0
         with torch.inference_mode():
-            while pos < len(valid_tensors):
-                chunk_np = np.stack(valid_tensors[pos : pos + curr_bs], axis=0)
-                try:
-                    pixel_values = torch.from_numpy(chunk_np).to(
-                        device=self.active_device,
-                        dtype=self.dtype,
-                        non_blocking=True,
-                    )
-                    if pixel_values.shape[1] == 1:
-                        pixel_values = pixel_values.repeat(1, 3, 1, 1)
-
-                    gen_ids = self.net.model.generate(
-                        pixel_values=pixel_values,
-                        max_new_tokens=self.max_seq_len,
-                        decoder_start_token_id=self.tokenizer.bos_token_id,
-                        do_sample=False,
-                        use_cache=True,
-                    )
-                    decoded = self.tokenizer.token2str(gen_ids[:, 1:])
-                    for offset, raw_latex in enumerate(decoded):
-                        results[valid_indices[pos + offset]] = self._clean_latex(raw_latex)
-                    pos += len(chunk_np)
-                except torch.cuda.OutOfMemoryError:
-                    torch.cuda.empty_cache()
-                    if curr_bs == 1:
-                        # Skip single pathological crop rather than crashing whole document
-                        pos += 1
-                    else:
-                        curr_bs = max(1, curr_bs // 2)
+            for tier_id in (0, 1, 2):
+                items = tiers[tier_id]
+                if not items:
+                    continue
+                items.sort(key=lambda x: x[0])
+                tier_max_tokens = items[0][4]
+                curr_bs = max(1, min(items[0][5], len(items)))
+                pos = 0
+                while pos < len(items):
+                    sub = items[pos : pos + curr_bs]
+                    chunk_np = np.stack([it[2] for it in sub], axis=0)
+                    try:
+                        pixel_values = torch.from_numpy(chunk_np).to(
+                            device=self.active_device,
+                            dtype=self.dtype,
+                            non_blocking=True,
+                        )
+                        gen_ids = self.net.model.generate(
+                            pixel_values=pixel_values,
+                            max_new_tokens=tier_max_tokens,
+                            decoder_start_token_id=self.tokenizer.bos_token_id,
+                            do_sample=False,
+                            use_cache=True,
+                        )
+                        decoded = self.tokenizer.token2str(gen_ids[:, 1:])
+                        for (_, c_key, _, dst_indices, _, _), raw_latex in zip(sub, decoded):
+                            cleaned = self._clean_latex(raw_latex)
+                            self._cache[c_key] = cleaned
+                            for dst_i in dst_indices:
+                                results[dst_i] = cleaned
+                        pos += len(sub)
+                    except torch.cuda.OutOfMemoryError:
+                        torch.cuda.empty_cache()
+                        if curr_bs == 1:
+                            pos += 1
+                        else:
+                            curr_bs = max(1, curr_bs // 2)
 
         return results
 
@@ -209,11 +330,36 @@ class FormulaRecognizer:
         for left, right in (("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)"), ("$", "$")):
             if text.startswith(left) and text.endswith(right) and len(text) > len(left) + len(right):
                 text = text[len(left) : -len(right)].strip()
+
+        text = normalize_latex_for_rendering(text)
+        text = _SPACED_FUNC_RE.sub(lambda m: "\\" + re.sub(r"\s+", "", m.group(1)), text)
+
+        # Unwrap single-element padding \begin{array}{rl} { x(t) } & {} \end{array} -> x(t)
+        if r"\\" not in text and text.startswith(r"\begin{array}") and text.endswith(r"\end{array}"):
+            m_arr = _SINGLE_ROW_ARRAY_RE.match(text)
+            if m_arr and _OUTER_LATEX_SPACE_RE.sub("", m_arr.group(1)):
+                cand = _OUTER_LATEX_SPACE_RE.sub("", m_arr.group(1))
+                if cand.count("{") == cand.count("}"):
+                    text = cand
+
+        # Unwrap outer \boxed{...} caused by residual table cell borders
+        if text.startswith(r"\boxed") and text.endswith("}"):
+            inner = text[len(r"\boxed") :].strip()
+            if inner.startswith("{") and inner.endswith("}"):
+                cand_b = inner[1:-1].strip()
+                if cand_b.count("{") == cand_b.count("}"):
+                    text = cand_b
+
+        text = _OUTER_LATEX_SPACE_RE.sub("", text).strip()
+        if not text or _PURE_SPACING_RE.match(text):
+            return ""
+
         # Reject degenerate hallucinated repetitions
-        if len(text) > 220 and (
-            text.count(r"\hat") > 12
-            or text.count(r"\bf") > 12
-            or text.count(r"\mathrm") > 16
+        if len(text) > 260 and (
+            text.count(r"\hat") > 14
+            or text.count(r"\bf") > 14
+            or text.count(r"\mathrm") > 20
+            or text.count(r"\overbrace") > 4
         ):
             return ""
         return text

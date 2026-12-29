@@ -21,6 +21,40 @@ class NativeTextSpan:
     font_size: float
     bold: bool = False
     italic: bool = False
+    font_name: str = ""
+    origin_y: float = 0.0
+    needs_math_ocr: bool = False
+
+
+_WINGDINGS_MAP = {
+    "à": "→",
+    "ß": "←",
+    "á": "↑",
+    "â": "↓",
+    "ó": "⇔",
+    "è": "⇒",
+    "ð": "⇨",
+    "§": "•",
+    "l": "•",
+    "n": "▪",
+    "u": "❖",
+    "Ø": "➢",
+    "ü": "✓",
+    "þ": "☑",
+}
+
+_MATH_FONT_KEYWORDS = (
+    "cambriamath",
+    "symbol",
+    "mt-extra",
+    "mathtype",
+    "cmmi",
+    "cmsy",
+    "cmex",
+    "euclid",
+    "msbm",
+    "msam",
+)
 
 
 @dataclass
@@ -57,6 +91,7 @@ def _extract_clean_spans(page: pymupdf.Page, scale: float) -> Tuple[List[NativeT
     raw_dict = page.get_text("dict")
     spans: List[NativeTextSpan] = []
     full_text_parts: List[str] = []
+    clean_non_math_parts: List[str] = []
 
     for block in raw_dict.get("blocks", []):
         if block.get("type") != 0:  # Only text blocks
@@ -68,17 +103,40 @@ def _extract_clean_spans(page: pymupdf.Page, scale: float) -> Tuple[List[NativeT
                 continue
 
             for span in line.get("spans", []):
-                text = unicodedata.normalize("NFC", span.get("text", ""))
-                if not text.strip():
+                raw_text = unicodedata.normalize("NFC", span.get("text", ""))
+                if not raw_text.strip():
                     continue
                 if _is_watermark_color(span.get("color", 0)):
                     continue
 
                 x0, y0, x1, y1 = span["bbox"]
+                origin = span.get("origin", (x0, y1))
                 flags = span.get("flags", 0)
-                font_name = span.get("font", "").lower()
+                raw_font = span.get("font", "")
+                font_name = raw_font.lower()
                 is_bold = bool(flags & 16) or ("bold" in font_name)
                 is_italic = bool(flags & 2) or ("italic" in font_name or "oblique" in font_name)
+
+                text = raw_text
+                needs_math = False
+                if "wingdings" in font_name or "webdings" in font_name:
+                    mapped_chars = [
+                        (ch if ch.isspace() else _WINGDINGS_MAP.get(ch, "•"))
+                        for ch in raw_text
+                    ]
+                    text = "".join(mapped_chars)
+                    is_bold = False
+                    is_italic = False
+                elif any(k in font_name for k in _MATH_FONT_KEYWORDS):
+                    needs_math = True
+                    font_sz_pt = float(span.get("size", 11.0))
+                    # CambriaMath OS/2 metrics report ~5x inflated vertical bbox spanning neighboring lines;
+                    # clamp inline span bbox tightly around the typographical baseline origin[1].
+                    if (y1 - y0) > 1.75 * font_sz_pt:
+                        y0 = max(y0, float(origin[1]) - 1.05 * font_sz_pt)
+                        y1 = min(y1, float(origin[1]) + 0.42 * font_sz_pt)
+                        if y1 <= y0:
+                            y1 = y0 + font_sz_pt
 
                 spans.append(
                     NativeTextSpan(
@@ -92,12 +150,19 @@ def _extract_clean_spans(page: pymupdf.Page, scale: float) -> Tuple[List[NativeT
                         font_size=float(span.get("size", 11.0)),
                         bold=is_bold,
                         italic=is_italic,
+                        font_name=raw_font,
+                        origin_y=float(origin[1] * scale),
+                        needs_math_ocr=needs_math,
                     )
                 )
                 full_text_parts.append(text)
+                if not needs_math:
+                    clean_non_math_parts.append(text)
 
     combined = " ".join(full_text_parts)
-    is_clean_native = len(combined.strip()) >= 30 and not _is_garbled_text(combined)
+    non_math_combined = " ".join(clean_non_math_parts)
+    probe_text = non_math_combined if len(non_math_combined.strip()) >= 12 else combined
+    is_clean_native = len(combined.strip()) >= 20 and not _is_garbled_text(probe_text)
     return spans, is_clean_native
 
 

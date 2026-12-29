@@ -3,6 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 import io
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +13,40 @@ from typing import Optional
 
 import latex2mathml.converter
 from lxml import etree
+
+_OPNAME_RE = re.compile(
+    r"\\operatorname\*?\s*\{\s*([A-Za-z](?:\s*[A-Za-z]){1,7})\s*\}"
+)
+_KNOWN_OPS = {
+    "lim": r"\lim",
+    "max": r"\max",
+    "min": r"\min",
+    "sup": r"\sup",
+    "inf": r"\inf",
+    "sin": r"\sin",
+    "cos": r"\cos",
+    "tan": r"\tan",
+    "cot": r"\cot",
+    "log": r"\log",
+    "ln": r"\ln",
+    "exp": r"\exp",
+    "det": r"\det",
+    "arg": r"\arg",
+    "gcd": r"\gcd",
+}
+
+
+def normalize_latex_for_rendering(latex: str) -> str:
+    """Normalize UniMERNet operatorname* idioms into standard LaTeX macros for XSLT & KaTeX."""
+    if not latex:
+        return ""
+
+    def _repl(m: re.Match) -> str:
+        compact = re.sub(r"\s+", "", m.group(1))
+        return _KNOWN_OPS.get(compact.lower(), rf"\mathrm{{{compact}}}")
+
+    out = _OPNAME_RE.sub(_repl, latex.strip())
+    return out
 
 _MML2OMML_CANDIDATES = [
     r"C:\Program Files\Microsoft Office\root\Office16\MML2OMML.XSL",
@@ -137,7 +172,7 @@ def latex_to_omml(latex: str, display: bool = True) -> Optional[etree._Element]:
     Fast path uses LRU cache + in-memory latex2mathml + Microsoft MML2OMML.XSL (<1ms);
     only falls back to Pandoc when braces are balanced.
     """
-    cleaned = (latex or "").strip()
+    cleaned = normalize_latex_for_rendering(latex or "")
     if not cleaned:
         return None
 

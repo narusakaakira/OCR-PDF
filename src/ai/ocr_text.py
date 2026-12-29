@@ -2,23 +2,42 @@ from __future__ import annotations
 
 from collections import defaultdict
 import math
+import os
 from pathlib import Path
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 import unicodedata
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 import torch
-import yaml
-from rapidocr_onnxruntime import RapidOCR
-from vietocr.tool.translate import build_model
+
+
+def _ensure_torch_cuda_dlls() -> None:
+    torch_lib = Path(sys.prefix) / "Lib" / "site-packages" / "torch" / "lib"
+    if torch_lib.is_dir():
+        lib_str = str(torch_lib)
+        if lib_str.lower() not in os.environ.get("PATH", "").lower():
+            os.environ["PATH"] = lib_str + os.pathsep + os.environ.get("PATH", "")
+        if hasattr(os, "add_dll_directory"):
+            try:
+                os.add_dll_directory(lib_str)
+            except OSError:
+                pass
+
+
+_ensure_torch_cuda_dlls()
+
+import onnxruntime as ort  # noqa: E402
+import yaml  # noqa: E402
+from rapidocr_onnxruntime import RapidOCR  # noqa: E402
+from vietocr.tool.translate import build_model  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_VIETOCR_DIR = PROJECT_ROOT / "models" / "vietocr"
 _VIETOCR_CONFIG_URL = "https://vocr.vn/data/vietocr/config"
 _VIETOCR_WEIGHT_URL = "https://vocr.vn/data/vietocr/vgg_seq2seq.pth"
-_WIDTH_TIERS = (128, 256, 384, 576, 896, 1280)
+_WIDTH_STEP = 16
 
 
 class TextOCR:
@@ -146,21 +165,15 @@ class TextOCR:
 
         raw_w = int(round(self.img_height * float(w) / float(h)))
         scaled_w = max(self.img_min_w, min(self.img_max_w, raw_w))
+        tier_w = min(
+            self.img_max_w,
+            max(self.img_min_w, int(math.ceil(scaled_w / float(_WIDTH_STEP)) * _WIDTH_STEP)),
+        )
 
-        tier_w = _WIDTH_TIERS[-1]
-        for cand_w in _WIDTH_TIERS:
-            if scaled_w <= cand_w:
-                tier_w = cand_w
-                break
-
-        resized_bgr = cv2.resize(line_bgr, (scaled_w, self.img_height), interpolation=cv2.INTER_CUBIC)
+        # Direct aspect-preserving resize to 16px-rounded width (matches VietOCR official process_image without white right-pad hallucination)
+        resized_bgr = cv2.resize(line_bgr, (tier_w, self.img_height), interpolation=cv2.INTER_CUBIC)
         resized_rgb = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
         chw = resized_rgb.transpose(2, 0, 1).astype(np.float32) * (1.0 / 255.0)
-
-        if scaled_w < tier_w:
-            padded = np.ones((3, self.img_height, tier_w), dtype=np.float32)
-            padded[:, :, :scaled_w] = chw
-            chw = padded
         return tier_w, chw
 
     def _decode_seq2seq_tensor(

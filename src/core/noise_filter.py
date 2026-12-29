@@ -10,7 +10,12 @@ from src.models.ast_schema import LayoutRegion
 
 
 _PAGE_NUMBER_RE = re.compile(
-    r"^(?:trang|page|tr\.|p\.)?\s*[-–—]?\s*\d{1,4}\s*(?:/\s*\d{1,4})?\s*[-–—]?$",
+    r"^(?:trang|page|tr\.|p\.)?\s*[-–—]?\s*(?:\d{1,4}|(?:x{0,3}(?:ix|iv|v?i{1,3}|v)))\s*(?:/\s*\d{1,4})?\s*[-–—]?$",
+    re.IGNORECASE,
+)
+
+_FOOTER_BOILERPLATE_RE = re.compile(
+    r"(?:downloaded\s+by\s+\S+|lomoarcpsd|available\s+free\s+of\s+charge\s+on\s*studocu)",
     re.IGNORECASE,
 )
 
@@ -38,14 +43,24 @@ def suppress_watermark_image(image_rgb: np.ndarray) -> np.ndarray:
 
 
 def is_page_number_text(text: str) -> bool:
-    return bool(_PAGE_NUMBER_RE.match(text.strip()))
+    cleaned = text.strip()
+    return bool(cleaned) and bool(_PAGE_NUMBER_RE.match(cleaned))
+
+
+def is_footer_boilerplate_text(text: str, y1: int, page_height: int, bottom_ratio: float = 0.86) -> bool:
+    """Match watermark/copyright footer lines strictly near the bottom margin (never touches cover body)."""
+    if "lomoarcpsd" in text.lower():
+        return True
+    if page_height > 0 and y1 < int(page_height * bottom_ratio):
+        return False
+    return bool(_FOOTER_BOILERPLATE_RE.search(text))
 
 
 def filter_layout_noise(
     regions: List[LayoutRegion],
     page_height: int,
     header_ratio: float = 0.065,
-    footer_ratio: float = 0.065,
+    footer_ratio: float = 0.085,
 ) -> List[LayoutRegion]:
     """
     Filter out Header, Footer, Page numbers (DocLayout-YOLO 'abandon' label
@@ -144,8 +159,11 @@ def sort_reading_order(regions: List[LayoutRegion], page_width: int) -> List[Lay
         else:
             right_col.append(r)
 
-    # If most blocks cleanly separate into left/right columns, order band-by-band
-    if len(left_col) >= 2 and len(right_col) >= 2:
+    # Require real content columns (not just narrow right-aligned equation numbers)
+    real_left = [r for r in left_col if (r.bbox[2] - r.bbox[0]) >= page_width * 0.16 and "caption" not in r.label.lower()]
+    real_right = [r for r in right_col if (r.bbox[2] - r.bbox[0]) >= page_width * 0.16 and "caption" not in r.label.lower()]
+
+    if len(real_left) >= 2 and len(real_right) >= 2:
         spanning.sort(key=lambda r: (r.bbox[1], r.bbox[0]))
         ordered: List[LayoutRegion] = []
         y_cursor = -1
