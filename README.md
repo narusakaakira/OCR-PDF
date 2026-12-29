@@ -170,3 +170,10 @@ Xem thêm chi tiết thiết kế và báo cáo đo kiểm hiệu năng trong th
 - [04. Luồng thực thi & Xử lý lỗi](docs/04_SYSTEM_FLOW.md)
 - [05. Phân tích điểm nghẽn, So sánh công nghệ & Benchmark](docs/05_PERFORMANCE_BRAINSTORM_AND_BENCHMARK.md)
 - [06. Kế hoạch nâng cấp Phương án B](docs/06_UPGRADE_PLAN_OPTION_B.md)
+
+---
+
+## Giấy phép (License)
+
+Dự án được phân phối dưới giấy phép **[MIT License](LICENSE)** — Copyright (c) 2026 `narusakaakira`.
+
