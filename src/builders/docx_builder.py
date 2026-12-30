@@ -6,7 +6,7 @@ from typing import List, Tuple
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 from docx import Document
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt
@@ -154,8 +154,9 @@ class DocxBuilder:
                 if omml is not None:
                     self._append_omml_to_paragraph(paragraph, omml)
                     continue
-                run = paragraph.add_run(f"${span.latex}$")
-                run.italic = True
+                fallback = span.fallback_text or span.latex
+                run = paragraph.add_run(fallback)
+                run.italic = True if span.fallback_text else True
             else:
                 run = paragraph.add_run(span.text)
                 run.bold = span.bold
@@ -163,17 +164,34 @@ class DocxBuilder:
 
     def _write_formula_block(self, doc: Document, block: ContentBlock) -> None:
         p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         p.paragraph_format.space_before = Pt(4)
         p.paragraph_format.space_after = Pt(6)
 
-        if block.latex:
-            omml = latex_to_omml(block.latex, display=True)
+        omml = latex_to_omml(block.latex, display=True) if block.latex else None
+        if block.equation_number:
+            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            p.paragraph_format.tab_stops.add_tab_stop(Inches(3.4), WD_TAB_ALIGNMENT.CENTER)
+            p.paragraph_format.tab_stops.add_tab_stop(Inches(6.8), WD_TAB_ALIGNMENT.RIGHT)
+            p.add_run("\t")
             if omml is not None:
-                o_math_para = etree.Element(f"{{{_OMML_NS}}}oMathPara")
-                o_math_para.append(omml)
-                p._p.append(o_math_para)
-                return
+                self._append_omml_to_paragraph(p, omml)
+            elif block.image_bytes:
+                run = p.add_run()
+                x1, _, x2, _ = block.bbox
+                est_w = max(1.0, min(5.4, (x2 - x1) / 250.0)) if x2 > x1 else 3.0
+                run.add_picture(io.BytesIO(block.image_bytes), width=Inches(est_w))
+            elif block.latex:
+                run = p.add_run(block.latex)
+                run.italic = True
+            p.add_run(f"\t{block.equation_number}")
+            return
+
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        if omml is not None:
+            o_math_para = etree.Element(f"{{{_OMML_NS}}}oMathPara")
+            o_math_para.append(omml)
+            p._p.append(o_math_para)
+            return
 
         if block.image_bytes:
             run = p.add_run()

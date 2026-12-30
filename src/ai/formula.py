@@ -29,13 +29,103 @@ _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 _SPACED_FUNC_RE = re.compile(
     r"(?<!\\)\b(c\s+o\s+s|s\s+i\s+n|t\s+a\s+n|l\s+o\s+g|l\s+i\s+m|m\s+a\s+x|m\s+i\s+n|e\s+x\s+p)\b"
 )
-_SINGLE_ROW_ARRAY_RE = re.compile(
-    r"^\\begin\{array\}\s*\{[^{}]*\}\s*(?:&\s*\{[\s{}]*\}\s*)*\{+\s*([^&]+?)\s*\}+(?:\s*&\s*\{[\s{}]*\})*\s*\\end\{array\}$"
+_ARRAY_FULL_RE = re.compile(
+    r"^\\begin\{array\}\s*\{[^{}]*\}(.*)\\end\{array\}$",
+    re.DOTALL,
 )
 _OUTER_LATEX_SPACE_RE = re.compile(
     r"^(?:\\qquad|\\quad|\\!|\\,|\\;|\\:|\\\s|\s)+|(?:\\qquad|\\quad|\\!|\\,|\\;|\\:|\\\s|\s)+$"
 )
 _PURE_SPACING_RE = re.compile(r"^(?:\\qquad|\\quad|\\!|\\,|\\;|\\:|\\\s|\s)*$")
+_EMPTY_BRACES_RE = re.compile(r"^[\s{}]*(?:\\(?:qquad|quad|!|,|;|:|\s)[\s{}]*)*$")
+
+
+def _split_top_level_array_cells(body: str) -> List[str]:
+    """Split an array body by top-level '&' and '\\\\' while respecting brace/env nesting."""
+    cells: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\":
+            if i + 1 < n and body[i + 1] == "\\" and depth == 0:
+                cells.append("".join(buf))
+                buf = []
+                i += 2
+                continue
+            buf.append(ch)
+            if i + 1 < n:
+                buf.append(body[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+        elif ch == "&" and depth == 0:
+            cells.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    cells.append("".join(buf))
+    return cells
+
+
+def _strip_outer_brace_pair(s: str) -> str:
+    cur = _OUTER_LATEX_SPACE_RE.sub("", s).strip()
+    while cur.startswith("{") and cur.endswith("}"):
+        depth = 0
+        wrapped = True
+        for idx, ch in enumerate(cur):
+            if ch == "\\":
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0 and idx < len(cur) - 1:
+                    wrapped = False
+                    break
+        if not wrapped or depth != 0:
+            break
+        inner = _OUTER_LATEX_SPACE_RE.sub("", cur[1:-1]).strip()
+        if not inner:
+            return ""
+        cur = inner
+    return cur
+
+
+def _unwrap_redundant_array(text: str) -> str:
+    """Unwrap padding \\begin{array}...\\end{array} wrappers containing only one non-empty cell."""
+    cur = text
+    for _ in range(3):
+        m = _ARRAY_FULL_RE.match(cur)
+        if not m:
+            break
+        cells = _split_top_level_array_cells(m.group(1))
+        non_empty = [c for c in cells if not _EMPTY_BRACES_RE.match(c)]
+        if len(non_empty) != 1:
+            break
+        cand = _strip_outer_brace_pair(non_empty[0])
+        if not cand or cand.count("{") != cand.count("}"):
+            break
+        cur = cand
+    return cur
+
+
+def _deduplicate_repeated_formula(text: str) -> str:
+    """Collapse accidental duplicate emission like 'A \\qquad A' into 'A'."""
+    parts = re.split(r"\s*(?:\\qquad|\\quad)\s*", text.strip())
+    parts = [p.strip() for p in parts if p.strip()]
+    if len(parts) == 2 and parts[0] == parts[1]:
+        return parts[0]
+    return text
 
 
 def _bootstrap_unimernet_submodules() -> None:
@@ -334,13 +424,8 @@ class FormulaRecognizer:
         text = normalize_latex_for_rendering(text)
         text = _SPACED_FUNC_RE.sub(lambda m: "\\" + re.sub(r"\s+", "", m.group(1)), text)
 
-        # Unwrap single-element padding \begin{array}{rl} { x(t) } & {} \end{array} -> x(t)
-        if r"\\" not in text and text.startswith(r"\begin{array}") and text.endswith(r"\end{array}"):
-            m_arr = _SINGLE_ROW_ARRAY_RE.match(text)
-            if m_arr and _OUTER_LATEX_SPACE_RE.sub("", m_arr.group(1)):
-                cand = _OUTER_LATEX_SPACE_RE.sub("", m_arr.group(1))
-                if cand.count("{") == cand.count("}"):
-                    text = cand
+        # Unwrap padding \begin{array}...\end{array} wrappers (even with empty rows or \qquad)
+        text = _unwrap_redundant_array(text)
 
         # Unwrap outer \boxed{...} caused by residual table cell borders
         if text.startswith(r"\boxed") and text.endswith("}"):
@@ -351,6 +436,7 @@ class FormulaRecognizer:
                     text = cand_b
 
         text = _OUTER_LATEX_SPACE_RE.sub("", text).strip()
+        text = _deduplicate_repeated_formula(text)
         if not text or _PURE_SPACING_RE.match(text):
             return ""
 

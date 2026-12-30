@@ -155,11 +155,16 @@ class MdBuilder:
 
                 elif block.block_type == BlockType.FORMULA_BLOCK:
                     if block.latex:
-                        lines.append(f"$$\n{block.latex}\n$$\n")
+                        tag_str = ""
+                        if block.equation_number:
+                            clean_num = block.equation_number.strip().lstrip("(").rstrip(")")
+                            tag_str = f" \\tag{{{clean_num}}}"
+                        lines.append(f"$$\n{block.latex}{tag_str}\n$$\n")
                     elif block.image_bytes:
                         img_counter += 1
                         rel_img = self._save_image(images_dir, out_path.parent, img_counter, block.image_bytes)
-                        lines.append(f"![Formula {img_counter}]({rel_img})\n")
+                        cap_suffix = f" *{block.equation_number}*" if block.equation_number else ""
+                        lines.append(f"![Formula {img_counter}]({rel_img}){cap_suffix}\n")
 
                 elif block.block_type == BlockType.TABLE:
                     md_table = _html_table_to_markdown(block.html_table) if block.html_table else ""

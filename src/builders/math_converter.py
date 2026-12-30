@@ -17,6 +17,13 @@ from lxml import etree
 _OPNAME_RE = re.compile(
     r"\\operatorname\*?\s*\{\s*([A-Za-z](?:\s*[A-Za-z]){1,7})\s*\}"
 )
+_STRIP_MACROS_RE = re.compile(
+    r"\\(?:ensuremath|boldmath|normalfont|allowdisplaybreaks|hfill|intercalmoon|textcent)\b\s*"
+)
+_TEXTBF_RE = re.compile(r"\\textbf\s*\{\s*([^{}]+?)\s*\}")
+_TEXTIT_RE = re.compile(r"\\textit\s*\{\s*([^{}]+?)\s*\}")
+_BIG_DELIM_RE = re.compile(r"\\(?:[Bb]igg?)\s*([{}|().\[\]]|\\[{}|])")
+_MML_LEAK_RE = re.compile(r"\\[A-Za-z]+|\\[{}|]")
 _KNOWN_OPS = {
     "lim": r"\lim",
     "max": r"\max",
@@ -37,7 +44,7 @@ _KNOWN_OPS = {
 
 
 def normalize_latex_for_rendering(latex: str) -> str:
-    """Normalize UniMERNet operatorname* idioms into standard LaTeX macros for XSLT & KaTeX."""
+    """Normalize UniMERNet operatorname* and stray formatting macros into standard LaTeX for XSLT & KaTeX."""
     if not latex:
         return ""
 
@@ -45,8 +52,14 @@ def normalize_latex_for_rendering(latex: str) -> str:
         compact = re.sub(r"\s+", "", m.group(1))
         return _KNOWN_OPS.get(compact.lower(), rf"\mathrm{{{compact}}}")
 
-    out = _OPNAME_RE.sub(_repl, latex.strip())
-    return out
+    out = latex.strip()
+    out = _STRIP_MACROS_RE.sub("", out)
+    out = _TEXTBF_RE.sub(r"\\mathbf{\1}", out)
+    out = _TEXTIT_RE.sub(r"\1", out)
+    out = _BIG_DELIM_RE.sub(r"\1", out)
+    out = out.replace(r"\bbk", r"\mathbf{k}").replace(r"\vline", r"\mid")
+    out = _OPNAME_RE.sub(_repl, out)
+    return out.strip()
 
 _MML2OMML_CANDIDATES = [
     r"C:\Program Files\Microsoft Office\root\Office16\MML2OMML.XSL",
@@ -86,17 +99,31 @@ def _get_xslt() -> Optional[etree.XSLT]:
     return None
 
 
+def _has_invalid_omml(omml: etree._Element) -> bool:
+    """Reject OMML with empty script bases (renders as □ in Word) or leaked raw LaTeX commands."""
+    for sub_tag in ("sSub", "sSup", "sSubSup"):
+        for node in omml.findall(f".//{{{_OMML_NS}}}{sub_tag}"):
+            base = node.find(f"{{{_OMML_NS}}}e")
+            if base is not None and not "".join(base.itertext()).strip():
+                return True
+    for mt in omml.findall(f".//{{{_OMML_NS}}}t"):
+        if mt.text and _MML_LEAK_RE.search(mt.text):
+            return True
+    return False
+
+
 def _latex_to_omml_via_xslt(latex: str) -> Optional[etree._Element]:
     transform = _get_xslt()
     if transform is None:
         return None
     mathml_str = latex2mathml.converter.convert(latex)
+    if _MML_LEAK_RE.search(mathml_str):
+        return None
     mathml_doc = etree.fromstring(mathml_str.encode("utf-8"))
     omml_doc = transform(mathml_doc)
     root = omml_doc.getroot()
-    if root is None:
+    if root is None or _has_invalid_omml(root):
         return None
-    # Strip xml:space / redundant attributes if needed and return oMath element
     return root
 
 
@@ -163,6 +190,8 @@ def _cached_omml_bytes(cleaned: str, display: bool) -> Optional[bytes]:
         pass
 
     omml = _latex_to_omml_via_pandoc(cleaned, display=display)
+    if omml is not None and _has_invalid_omml(omml):
+        return None
     return etree.tostring(omml) if omml is not None else None
 
 

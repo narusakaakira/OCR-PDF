@@ -30,6 +30,7 @@ class InlineSpan:
     latex: Optional[str] = None
     bold: bool = False
     italic: bool = False
+    fallback_text: Optional[str] = None
 
 
 @dataclass
@@ -42,6 +43,7 @@ class ContentBlock:
     html_table: Optional[str] = None
     latex: Optional[str] = None
     image_bytes: Optional[bytes] = None  # PNG bytes (300 DPI) for FIGURE or fallback
+    equation_number: Optional[str] = None
 
 
 @dataclass

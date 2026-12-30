@@ -150,6 +150,19 @@ def _group_spans_into_lines(
     return clean_lines
 
 
+def _safe_fallback_text(cluster: Sequence[NativeTextSpan]) -> Optional[str]:
+    """Return clean readable fallback text for inline math clusters when non-garbled."""
+    raw = "".join(s.text for s in cluster).strip()
+    if not raw or len(raw) > 40:
+        return None
+    if any(ord(ch) >= 0xE000 or ord(ch) < 32 or ch == "\ufffd" for ch in raw):
+        return None
+    # Reject Type3/remapped math encodings such as ',(!)' or 'î$(!)'
+    if "(!)" in raw or any(ch in raw for ch in ("î", "ë", "ï", "â", "ã", "ä", "å")):
+        return None
+    return raw
+
+
 def _has_vietnamese_diacritics(text: str) -> bool:
     return any(ord(ch) > 127 and ch not in _ALLOWED_MATH_UNICODE for ch in text)
 
@@ -298,15 +311,41 @@ def _build_spans_and_inline_tasks(
                             break
                         end_i += 1
                     cluster = line_spans[idx:end_i]
+                    single_txt = cluster[0].text.strip() if len(cluster) == 1 else ""
+                    if (
+                        len(cluster) == 1
+                        and "cambriamath" in cluster[0].font_name.lower()
+                        and len(single_txt) == 1
+                        and single_txt.isascii()
+                        and single_txt.isalpha()
+                    ):
+                        if merged and not merged[-1].is_formula and merged[-1].text and not merged[-1].text.endswith((" ", "\n", "(", "[")):
+                            merged[-1].text += " "
+                        merged.append(InlineSpan(text="", is_formula=True, latex=single_txt, fallback_text=single_txt))
+                        idx = end_i
+                        continue
+
                     mx1 = min(s.bbox[0] for s in cluster)
                     my1 = min(s.bbox[1] for s in cluster)
                     mx2 = max(s.bbox[2] for s in cluster)
                     my2 = max(s.bbox[3] for s in cluster)
-                    m_crop = _crop_rgb(cleaned_rgb, (mx1, my1, mx2, my2), pad=5)
+                    h_img, w_img = cleaned_rgb.shape[:2]
+                    left_lim = line_spans[idx - 1].bbox[2] if idx > 0 else 0
+                    right_lim = line_spans[end_i].bbox[0] if end_i < n else w_img
+                    cx1 = max(left_lim, max(0, mx1 - 2))
+                    cx2 = min(right_lim, min(w_img, mx2 + 2))
+                    cy1 = max(0, my1 - 4)
+                    cy2 = min(h_img, my2 + 4)
+                    m_crop = cleaned_rgb[cy1:cy2, cx1:cx2] if (cx2 > cx1 and cy2 > cy1) else np.empty((0, 0, 3), dtype=np.uint8)
                     if m_crop.size > 0:
                         if merged and not merged[-1].is_formula and merged[-1].text and not merged[-1].text.endswith((" ", "\n", "(", "[")):
                             merged[-1].text += " "
-                        f_span = InlineSpan(text="", is_formula=True, latex="")
+                        f_span = InlineSpan(
+                            text="",
+                            is_formula=True,
+                            latex="",
+                            fallback_text=_safe_fallback_text(cluster),
+                        )
                         merged.append(f_span)
                         inline_formula_tasks.append((f_span, m_crop))
                     idx = end_i
@@ -407,7 +446,7 @@ def _is_false_positive_formula_region(matched_native: Sequence[NativeTextSpan]) 
         return False
     clean_alpha = 0
     math_chars = 0
-    has_vn = False
+    vn_words = 0
     for sp in matched_native:
         t = sp.text.strip()
         if not t:
@@ -417,8 +456,47 @@ def _is_false_positive_formula_region(matched_native: Sequence[NativeTextSpan]) 
         else:
             clean_alpha += sum(c.isalpha() for c in t)
             if _has_vietnamese_diacritics(t):
-                has_vn = True
-    return has_vn and clean_alpha >= 28 and clean_alpha >= math_chars * 2
+                vn_words += sum(1 for w in t.split() if _has_vietnamese_diacritics(w))
+    return vn_words >= 2 and clean_alpha >= 16 and clean_alpha >= math_chars
+
+
+def _split_trailing_vietnamese_from_formula(
+    matched_native: Sequence[NativeTextSpan],
+    region_bbox: Tuple[int, int, int, int],
+) -> Optional[Tuple[Tuple[int, int, int, int], List[NativeTextSpan]]]:
+    """
+    If a formula block has a trailing Vietnamese prose clause on the right (e.g. 'với m = số nguyên dương'),
+    return (trimmed_formula_bbox, trailing_spans) so UniMERNet only crops the math portion.
+    """
+    if not matched_native:
+        return None
+    fx1, fy1, fx2, fy2 = region_bbox
+    fw = fx2 - fx1
+    if fw < 120:
+        return None
+
+    vn_spans = [
+        sp for sp in matched_native
+        if not sp.needs_math_ocr and _has_vietnamese_diacritics(sp.text)
+    ]
+    if not vn_spans:
+        return None
+
+    min_vn_x = min(sp.bbox[0] for sp in vn_spans)
+    # Only split when Vietnamese text clearly sits in the right portion of the formula block
+    if min_vn_x <= fx1 + 0.30 * fw:
+        return None
+
+    # Include any non-math/math spans starting near or after min_vn_x (e.g. 'với m = số nguyên dương')
+    split_x = min_vn_x
+    for sp in matched_native:
+        if sp.bbox[0] >= min_vn_x - 60 and sp.text.strip().lower() in ("với", "khi", "nếu", "thì", "và", "hoặc"):
+            split_x = min(split_x, sp.bbox[0])
+
+    trailing = [sp for sp in matched_native if sp.bbox[0] >= split_x - 4]
+    if not trailing or split_x <= fx1 + 30:
+        return None
+    return (fx1, fy1, max(fx1 + 20, split_x - 4), fy2), trailing
 
 
 def _format_clean_native_cell_html(cell_spans: Sequence[NativeTextSpan]) -> str:
@@ -796,16 +874,49 @@ class ConversionPipeline:
                     table_drafts.append((blk, crop, cell_entries))
 
                 elif block_type == BlockType.FORMULA_BLOCK:
-                    crop = _crop_rgb(cleaned_rgb, region.bbox, pad=6)
+                    formula_bbox = region.bbox
+                    trailing_vn_spans: List[NativeTextSpan] = []
+                    if loaded_page.is_native_text and loaded_page.native_spans:
+                        f_probe = _spans_inside_bbox(loaded_page.native_spans, region.bbox)
+                        split_res = _split_trailing_vietnamese_from_formula(f_probe, region.bbox)
+                        if split_res is not None:
+                            formula_bbox, trailing_vn_spans = split_res
+
+                    crop = _crop_rgb(cleaned_rgb, formula_bbox, pad=6)
                     if crop.size == 0:
                         continue
                     blk = ContentBlock(
                         block_type=BlockType.FORMULA_BLOCK,
-                        bbox=region.bbox,
+                        bbox=formula_bbox,
                         reading_order=idx,
                     )
                     draft_blocks.append(blk)
                     block_formula_tasks.append((blk, crop))
+
+                    if trailing_vn_spans:
+                        t_bbox = (
+                            min(s.bbox[0] for s in trailing_vn_spans),
+                            min(s.bbox[1] for s in trailing_vn_spans),
+                            max(s.bbox[2] for s in trailing_vn_spans),
+                            max(s.bbox[3] for s in trailing_vn_spans),
+                        )
+                        t_spans = _build_spans_and_inline_tasks(
+                            trailing_vn_spans,
+                            t_bbox,
+                            BlockType.PARAGRAPH,
+                            cleaned_rgb,
+                            loaded_page.height,
+                            inline_formula_tasks,
+                        )
+                        if t_spans:
+                            draft_blocks.append(
+                                ContentBlock(
+                                    block_type=BlockType.PARAGRAPH,
+                                    bbox=t_bbox,
+                                    reading_order=idx,
+                                    spans=t_spans,
+                                )
+                            )
 
                 else:  # HEADING, PARAGRAPH, CAPTION
                     spans: List[InlineSpan] = []
@@ -867,6 +978,11 @@ class ConversionPipeline:
                 cleaned_inl = latex.strip() if latex else ""
                 if cleaned_inl and _has_balanced_braces(cleaned_inl) and r"\phantom" not in cleaned_inl:
                     inl_span.latex = cleaned_inl
+                elif inl_span.fallback_text:
+                    inl_span.is_formula = False
+                    inl_span.latex = None
+                    inl_span.text = inl_span.fallback_text
+                    inl_span.italic = True
                 else:
                     inl_span.latex = ""
 
@@ -958,7 +1074,27 @@ class ConversionPipeline:
                             continue
                 valid_blocks.append(blk)
 
-            for new_order, blk in enumerate(valid_blocks):
+            # Pair standalone equation numbers like '(1.12)' with their adjacent FORMULA_BLOCK on the same row
+            merged_blocks: List[ContentBlock] = []
+            for blk in valid_blocks:
+                if blk.block_type == BlockType.CAPTION and not blk.image_bytes:
+                    cap_txt = "".join((s.latex or "") if s.is_formula else s.text for s in blk.spans).strip()
+                    if _EQUATION_NUM_ONLY_RE.match(cap_txt):
+                        cy_mid = 0.5 * (blk.bbox[1] + blk.bbox[3])
+                        paired = False
+                        for prev in reversed(merged_blocks):
+                            if prev.block_type == BlockType.FORMULA_BLOCK and not prev.equation_number:
+                                fy_mid = 0.5 * (prev.bbox[1] + prev.bbox[3])
+                                max_h = max(prev.bbox[3] - prev.bbox[1], blk.bbox[3] - blk.bbox[1], 40)
+                                if abs(cy_mid - fy_mid) <= 0.75 * max_h:
+                                    prev.equation_number = cap_txt
+                                    paired = True
+                                    break
+                        if paired:
+                            continue
+                merged_blocks.append(blk)
+
+            for new_order, blk in enumerate(merged_blocks):
                 blk.reading_order = new_order
 
             window_asts.append(
@@ -967,7 +1103,7 @@ class ConversionPipeline:
                     width=loaded_page.width,
                     height=loaded_page.height,
                     is_native_text=loaded_page.is_native_text,
-                    blocks=valid_blocks,
+                    blocks=merged_blocks,
                 )
             )
 
