@@ -12,10 +12,10 @@
 - Hiển thị tiến trình xử lý theo từng trang (Progress Bar + Log trạng thái) và nút Mở thư mục kết quả sau khi xong.
 
 ### FR-02: Chuyển đổi chuẩn xác các thành phần phức tạp
-- **Văn bản & Tiêu đề:** Giữ đúng cấu trúc phân cấp (Heading, đoạn văn, danh sách), hỗ trợ tiếng Việt có dấu + tiếng Anh + ký hiệu kỹ thuật.
-- **Bảng (PDF $\rightarrow$ Word Table):** Tái tạo thành bảng gốc trong Word, giữ đúng số dòng, số cột và các ô gộp (`rowspan`, `colspan`).
-- **Công thức toán (PDF $\rightarrow$ Word MathText / OMML):** Nhận diện công thức sang LaTeX và chuyển đổi thành **Equation gốc (`w:oMath`)** trong Word để người dùng có thể bấm vào chỉnh sửa trực tiếp.
-- **Ảnh & Đồ thị (PDF $\rightarrow$ Word Image):** Tách riêng vùng ảnh/đồ thị ở độ phân giải cao (300 DPI) và chèn đúng vị trí kèm chú thích (Caption).
+- **Văn bản & Tiêu đề:** Giữ đúng cấu trúc phân cấp (`H1`..`H4` theo cấp mục và cỡ chữ, đoạn văn, danh sách, mục lục có chấm dẫn), hỗ trợ tiếng Việt có dấu + tiếng Anh + ký hiệu kỹ thuật.
+- **Bảng (PDF $\rightarrow$ Word Table Cell-level Hybrid):** Tái tạo thành bảng gốc trong Word, giữ đúng số dòng, số cột, các ô gộp (`rowspan`, `colspan`), chỉ số `<sub>`/`<sup>` và công thức toán `w:oMath` bên trong từng ô.
+- **Công thức toán (PDF $\rightarrow$ Word MathText / OMML):** Nhận diện cả công thức khối, công thức nội dòng (inline) và công thức trong bảng sang LaTeX sạch; tự động tách phần chú thích tiếng Việt nằm chung dòng công thức, ghép số thứ tự công thức `(1.12)` nằm cùng hàng, và chuyển đổi thành **Equation gốc (`w:oMath`)** đã kiểm định trong Word (có `fallback_text` cho inline và ảnh `300 DPI` dự phòng cho khối công thức để không bao giờ sinh lỗi XML hay ô vuông rỗng `□`).
+- **Ảnh & Đồ thị (PDF $\rightarrow$ Word Image):** Tách riêng vùng ảnh/đồ thị ở độ phân giải cao (250–300 DPI) và chèn đúng vị trí kèm chú thích (Caption).
 
 ### FR-03: Lọc nhiễu tự động (Noise Filtering)
 - Tự động nhận diện và **lược bỏ**:
@@ -33,7 +33,7 @@
   - VRAM tiêu thụ đỉnh ổn định ở mức **~2.8 – 4.2 GB / 6.0 GB** (an toàn tuyệt đối trên RTX 3050 6 GB, có cơ chế tự giảm batch size nếu gặp trang cực dày công thức).
   - Không để bất kỳ model AI nào nghẽn 100% trên CPU làm GPU đứng chờ; CPU đa nhân (`i7-13700F`) chỉ đảm nhận tiền xử lý song song (render PDF + lọc watermark OpenCV C++) và hậu xử lý dựng file.
   - Tận dụng In-Memory buffer trên 32 GB RAM (không ghi ảnh trang tạm ra ổ cứng).
-- **Hoạt động Offline:** Toàn bộ trọng số model (`DocLayout-YOLO`, `UniMERNet-Small`, `PP-OCRv4_det`, `VietOCR`, `SLANet-plus`) được cache local trong dự án, không phụ thuộc API đám mây.
+- **Hoạt động Offline:** Toàn bộ trọng số model (`DocLayout-YOLO`, `UniMERNet-Base` / `UniMERNet-Small`, `PP-OCRv4_det`, `VietOCR`, `SLANet-plus`) được cache local trong dự án, không phụ thuộc API đám mây.
 
 ## 4. Tiêu chí nghiệm thu (Acceptance Criteria)
 1. Chạy thành công trên cả file báo cáo ngắn (`NHÓM 02-TNVL2-TIẾT 7.pdf`) lẫn giáo trình kỹ thuật dày (~181 trang như *Lý thuyết mạch*), mở được file `.docx` kết quả bằng Microsoft Word không báo lỗi XML.

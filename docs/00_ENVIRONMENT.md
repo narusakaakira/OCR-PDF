@@ -57,8 +57,8 @@ Chạy lệnh sau để xác nhận PyTorch và ONNX Runtime đều nhận đún
 | **PDF & Ảnh** | `pymupdf==2.2`, `opencv-python-headless`, `pillow==13.0.0` | Render PDF đa luồng (250–300 DPI), check text layer, khử watermark C++ vector hóa |
 | **Layout & Bảng** | `doclayout-yolo==0.0.4`, `rapid-table==3.0.2` (`SLANet-plus`) | Layout Analysis theo batch FP16 trên GPU, nhận diện cấu trúc bảng `rowspan`/`colspan` |
 | **Text OCR (Tiếng Việt + Anh)** | `rapidocr-onnxruntime==1.4.4` (`PP-OCRv4_det`) + **`vietocr`** (`vgg_seq2seq` FP16) | Hybrid OCR trên GPU: `PP-OCRv4_det` bắt tọa độ dòng chữ + `VietOCR` gom batch nhận diện chuẩn dấu tiếng Việt |
-| **Formula $\rightarrow$ LaTeX** | `transformers`, `accelerate`, `safetensors` (**`UniMERNet`**: `wanderkid/unimernet_small`) | Nhận diện công thức toán kỹ thuật trên GPU (`bfloat16` + KV-cache + True Tensor Batching), thay thế `rapid-latex-ocr` |
-| **Toán & Word** | `latex2mathml==3.81.1`, `python-docx==1.2.0`, `lxml==6.2.1` (+ `Pandoc 3.14`) | Chuyển LaTeX $\rightarrow$ OMML (kèm `@lru_cache`) và dựng file `.docx` |
+| **Formula $\rightarrow$ LaTeX** | `unimernet==0.2.3`, `transformers`, `accelerate`, `safetensors` (**`UniMERNet-Base`**: `wanderkid/unimernet_base`, fallback offline `wanderkid/unimernet_small`) | Nhận diện công thức toán kỹ thuật trên GPU (`bfloat16` + KV-cache + 3-Tier Dynamic Token Batching + Perceptual RAM Cache) |
+| **Toán & Word** | `latex2mathml==3.81.1`, `python-docx==1.2.0`, `lxml==6.2.1` (+ `Pandoc 3.14`) | Chuẩn hóa LaTeX, kiểm định & chuyển LaTeX $\rightarrow$ OMML (kèm `@lru_cache`, chặn ô vuông `□` rỗng cơ sở) và dựng file `.docx` |
 | **Giao diện Desktop** | `PySide6==6.12.1` | Cửa sổ chọn file PDF input / thư mục output, log trạng thái thiết bị GPU/CPU |
 
 ---

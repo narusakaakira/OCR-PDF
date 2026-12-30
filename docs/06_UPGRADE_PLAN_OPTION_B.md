@@ -1,6 +1,6 @@
 # 06. Kế hoạch Triển khai Nâng cấp Hiệu năng & Độ chính xác (Phương án B)
 
-> **Trạng thái:** Chờ duyệt kế hoạch (Chưa chỉnh sửa mã nguồn `src/`)  
+> **Trạng thái:** Đã hoàn thành triển khai (Tiếp tục tinh chỉnh độ chính xác chuyên sâu tại `07_INCIDENT_INVESTIGATION_AND_REMEDIATION_PLAN.md`)  
 > **Mục tiêu:** Đưa toàn bộ tải AI nặng từ CPU sang GPU **RTX 3050 (6 GB VRAM)** với cơ chế **KV-cache + Multi-Page Dynamic Batching**, kết hợp đa luồng trên **i7-13700F (24 luồng) + 32 GB RAM**, nâng chuẩn nhận diện **Toán kỹ thuật (`UniMERNet`)** và **Tiếng Việt Scan (`VietOCR`)**, kéo thời gian xử lý file 181 trang từ ~25–60 phút xuống **~45–110 giây** (Hybrid) hoặc **~2.5–4.2 phút** (Scan 100%).
 
 ---

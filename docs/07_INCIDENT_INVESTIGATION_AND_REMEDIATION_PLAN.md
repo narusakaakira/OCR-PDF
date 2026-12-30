@@ -74,3 +74,32 @@ Dự án chạy xong 181 trang dưới 100 giây nhưng trả giá đắt về �
   - Phát hiện chính xác các font toán thiếu/hỏng `ToUnicode` CMap từ `page.get_fonts(full=True)` và kiểm tra mẫu ký tự span; đổi thẳng bullet `Wingdings`/`Symbol` đầu dòng thành `•`.
   - Gộp các span toán nội dòng đứng cạnh nhau trên cùng dòng (kể cả chỉ số trên/dưới `7–9pt`) thành 1 `bbox` inline, cắt ảnh đệm trắng `6px`, giải mã qua Tầng 1 `UniMERNet` (có RAM Cache) và gắn lại thành `InlineSpan(is_formula=True, latex=...)` xen giữa các span tiếng Việt gốc.
 - **Nghiệm thu:** Kiểm thử tự động trên các trang trọng điểm (Trang bìa `1–2`, Mục lục & Bảng ký hiệu `5–17`, Công thức & Inline math `33`, `39`, Bảng biến đổi Fourier Chương 3, Ma trận Chương 7) và chạy toàn bộ file `181` trang trong `input/` xuất ra `output/`.
+
+---
+
+## 4. Tinh chỉnh Độ chính xác Vòng 2 — Xử lý Rò rỉ LaTeX, Ô vuông `□`, Inline Math & Ghép số thứ tự công thức (Commit `76c4f9e`)
+
+Sau khi rà soát toàn bộ XML của `181` trang `.docx` ở Vòng 1 đối chiếu với PDF gốc, hệ thống ghi nhận thêm 6 nhóm lỗi tinh vi ở tầng chuyển đổi `UniMERNet` $\rightarrow$ `latex2mathml` $\rightarrow$ `OMML` và đã khắc phục triệt để qua 5 hạng mục:
+
+1. **Làm sạch vỏ `\begin{array}` rỗng & Macro rác (`src/ai/formula.py`, `src/builders/math_converter.py`):**
+   - Bổ sung `_unwrap_redundant_array` để bóc toàn bộ vỏ `\begin{array}...\end{array}` chỉ chứa 1 ô có nội dung (kể cả khi có hàng rỗng `\\` hay khoảng đệm `\qquad` làm chữ inline bị đội vọt lên khỏi dòng và hở khoảng trắng dài).
+   - Chuẩn hóa/loại bỏ các macro định dạng không tương thích XSLT (`\ensuremath`, `\boldmath`, `\textbf`, `\textit`, `\normalfont`, `\allowdisplaybreaks`, `\hfill`, `\intercalmoon`, `\textcent`, `\bbk`, `\Big...`) và khử mẫu lặp ngắn `A \qquad A` (`_deduplicate_repeated_formula`).
+2. **Kiểm định chất lượng MathML & OMML (`_has_invalid_omml` trong `src/builders/math_converter.py`):**
+   - Phát hiện trường hợp `latex2mathml` không văng lỗi mà biến lệnh lạ thành văn bản `<mtext>\boldmath</mtext>` để ép chuyển sang fallback `Pandoc`.
+   - Từ chối mọi cây `<m:oMath>` có phần tử cơ sở `<m:e>` rỗng trước `<m:sSub>`/`<m:sSup>`/`<m:sSubSup>` (nguyên nhân sinh ra ô vuông nét đứt `□` ở các hệ phương trình ngoặc nhọn `\left\{ _0 ^1`), tự động kích hoạt ảnh crop PNG `300 DPI` dự phòng cho khối công thức.
+3. **Bảo toàn Ký hiệu Inline & Miễn OCR cho biến chữ cái đơn (`src/pipeline.py`, `src/models/ast_schema.py`):**
+   - Biến chữ cái Latin ASCII đơn lẻ (`k`, `m`, `s`...) thuộc font `CambriaMath` được dựng thẳng thành `InlineSpan` toán học (`0ms` GPU), không gửi ảnh crop quá nhỏ qua `UniMERNet`.
+   - Thu hẹp biên cắt ngang inline theo ranh giới span liền kề để không liếm vào dấu phẩy/ngoặc kép, đồng thời lưu `fallback_text` trên `InlineSpan` để khôi phục chữ gốc khi kết quả OCR bị rỗng hoặc dính `\phantom`.
+4. **Tách chú thích Tiếng Việt khỏi khối công thức (`src/pipeline.py`):**
+   - Nới ngưỡng `_is_false_positive_formula_region` và thêm `_split_trailing_vietnamese_from_formula` để cắt riêng phần chú thích tiếng Việt nằm bên phải dòng công thức (như `với m = số nguyên dương`), ngăn `UniMERNet` biến dấu tiếng Việt thành ký tự Hy Lạp.
+5. **Ghép số thứ tự công thức cùng hàng (`src/pipeline.py`, `src/builders/docx_builder.py`, `src/builders/md_builder.py`):**
+   - Ghép các nhãn số thứ tự rời `(1.12)` vào `ContentBlock.equation_number` của khối công thức cùng tọa độ dọc `y`; dàn trên cùng 1 dòng bằng 2 Tab-stop (giữa trang + sát lề phải) trong `.docx` và `\tag{1.12}` trong `.md`.
+
+### Kết quả đo kiểm XML trên toàn bộ 181 trang `.docx` (Trước $\rightarrow$ Sau Vòng 2)
+- **Thời gian chạy toàn trình (`.docx` + `.md`):** `242.28 giây` (`~1.34 giây/trang`, tổng `2.270` Equation `<m:oMath>`).
+- **Công thức ghép số thứ tự cùng dòng:** `0` $\rightarrow$ **`446`**
+- **Lỗi lộ lệnh LaTeX bên trong hộp Equation (`m:t`):** `82` $\rightarrow$ **`0`**
+- **Lỗi ô vuông nét đứt `□` (thiếu biến cơ sở):** `17` $\rightarrow$ **`0`**
+- **Lỗi tràn dấu `$` ra mặt chữ (`w:t`):** `6` $\rightarrow$ **`1`**
+- **Công thức inline chứa ma trận `<m:m>`:** `191` $\rightarrow$ **`49`** (giảm toàn bộ vỏ `array` 1 phần tử)
+- **Công thức inline bị nhân đôi:** `4` $\rightarrow$ **`2`**
